@@ -5,7 +5,7 @@ PYCADE - a tiny game collection for the macOS terminal.
 Run:  python3 pycade.py
 Needs: Python 3 (curses is built in). Terminal size 80x24 or bigger works best.
 
-Games: Snake, Pong (vs CPU), Tic-Tac-Toe (vs computer), Hangman
+Games: Snake, Pong (vs CPU), Tic-Tac-Toe (vs computer), Hangman, Pixel Bowl (football)
 """
 import curses
 import json
@@ -469,12 +469,372 @@ def play_hangman(s):
             return
 
 
+# -------------------------------------------------------------- pixel bowl
+# A retro football game: you are the quarterback. Four quarters, one drive each,
+# against a simulated CPU. Throw to a receiver before the rushers sack you.
+BOWL_ROWS, BOWL_COLS = 18, 44
+LOS_ROW = 15  # the line of scrimmage; every row above it is a yard downfield
+QB_START = (17.0, BOWL_COLS / 2)
+BALL_SPEED = 1.6
+ORDINALS = ["1st", "2nd", "3rd", "4th"]
+
+# name: (waypoints as (rows, sideways) from the start, does it cut toward the middle)
+ROUTES = {
+    "go": ([(-13, 0)], False),
+    "slant": ([(-2, 0), (-8, 7)], True),
+    "out": ([(-7, 0), (-7, 10)], False),
+    "post": ([(-6, 0), (-13, 7)], True),
+    "curl": ([(-9, 0), (-7, 0)], False),
+    "dig": ([(-8, 0), (-8, 9)], True),
+}
+
+
+class QuitBowl(Exception):
+    pass
+
+
+def _dist(a, b):
+    return ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5
+
+
+def _toward(pos, target, step):
+    d = _dist(pos, target)
+    if d <= step or d == 0:
+        return [target[0], target[1]]
+    f = step / d
+    return [pos[0] + (target[0] - pos[0]) * f, pos[1] + (target[1] - pos[1]) * f]
+
+
+class _Recv:
+    """A receiver who runs a fixed route, so a throw can lead him."""
+
+    def __init__(self, start, route, inward, side, speed):
+        sign = side if inward else -side
+        self.pts = [start]
+        for dr, dc in route:
+            r = max(1.0, start[0] + dr)
+            c = min(BOWL_COLS - 2.0, max(1.0, start[1] + dc * sign))
+            self.pts.append((r, c))
+        self.speed = speed
+
+    def pos_at(self, t):
+        left = self.speed * t
+        for a, b in zip(self.pts, self.pts[1:]):
+            seg = _dist(a, b)
+            if left <= seg:
+                f = left / seg if seg else 0
+                return (a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f)
+            left -= seg
+        return self.pts[-1]
+
+
+class _Play:
+    def __init__(self, level):
+        self.level = level
+        self.t = 0
+        self.qb = [QB_START[0], QB_START[1]]
+        self.state = "rush"  # rush -> air -> done
+        self.ball = None
+        self.result = None  # (kind, yards, receiver index)
+        self.recv, self.cover = [], []
+        centers = [random.uniform(5, 11), random.uniform(19, 25), random.uniform(33, 39)]
+        for c, name in zip(centers, random.sample(list(ROUTES), 3)):
+            route, inward = ROUTES[name]
+            side = 1 if c < BOWL_COLS / 2 else -1
+            v = random.uniform(0.40, 0.47)
+            self.recv.append(_Recv((float(LOS_ROW), c), route, inward, side, v))
+            f = 0.76 + 0.025 * level + random.uniform(-0.06, 0.06)
+            self.cover.append({"pos": [LOS_ROW - 1.0, c + random.uniform(-1, 1)], "speed": v * f})
+        self.rushers = [
+            {"pos": [LOS_ROW - 0.5, BOWL_COLS / 2 - 7 + random.uniform(-2, 2)]},
+            {"pos": [LOS_ROW - 0.5, BOWL_COLS / 2 + 7 + random.uniform(-2, 2)]},
+        ]
+        self.rush_speed = 0.13 + 0.015 * level
+        self.rush_delay = 11 - 2 * level
+
+    def recv_pos(self, i):
+        return self.recv[i].pos_at(self.t)
+
+    def openness(self, i):
+        pos = self.recv_pos(i)
+        return min(_dist(pos, d["pos"]) for d in self.cover)
+
+    def move_qb(self, dx):
+        if self.state == "rush":
+            self.qb[1] = min(BOWL_COLS - 2.0, max(1.0, self.qb[1] + dx))
+
+    def throw(self, i):
+        if self.state != "rush" or not 0 <= i < len(self.recv):
+            return
+        T = 1
+        for _ in range(4):
+            target = self.recv[i].pos_at(self.t + T)
+            T = max(1, int(-(-_dist(self.qb, target) // BALL_SPEED)))
+        self.ball = {"from": list(self.qb), "to": self.recv[i].pos_at(self.t + T), "T": T, "n": 0, "idx": i}
+        self.state = "air"
+
+    def finish(self, kind, yards=0, idx=None):
+        self.result = (kind, yards, idx)
+        self.state = "done"
+
+    def ball_pos(self):
+        b = self.ball
+        f = min(1.0, b["n"] / b["T"])
+        return (b["from"][0] + (b["to"][0] - b["from"][0]) * f,
+                b["from"][1] + (b["to"][1] - b["from"][1]) * f)
+
+    def step(self):
+        if self.state == "done":
+            return
+        self.t += 1
+        for i, d in enumerate(self.cover):
+            d["pos"] = _toward(d["pos"], self.recv_pos(i), d["speed"])
+        if self.state == "rush":
+            if self.t > self.rush_delay:
+                for r in self.rushers:
+                    r["pos"] = _toward(r["pos"], self.qb, self.rush_speed)
+            if any(_dist(r["pos"], self.qb) < 1.1 for r in self.rushers) or self.t > 220:
+                self.finish("sack", -7)
+        elif self.state == "air":
+            self.ball["n"] += 1
+            if self.ball["n"] >= self.ball["T"]:
+                self._resolve()
+
+    def _resolve(self):
+        i = self.ball["idx"]
+        spot = self.recv_pos(i)
+        dd = min(_dist(spot, d["pos"]) for d in self.cover)
+        if not (0 <= spot[0] < BOWL_ROWS and 0 <= spot[1] < BOWL_COLS):
+            return self.finish("incomplete", 0, i)
+        roll = random.random()
+        if dd <= 1.0:
+            kind = "catch" if roll < 0.38 else "incomplete" if roll < 0.90 else "int"
+        elif dd <= 1.6:
+            kind = "catch" if roll < 0.75 else "incomplete" if roll < 0.97 else "int"
+        else:
+            kind = "catch"
+        if kind != "catch":
+            return self.finish(kind, 0, i)
+        yac = random.randint(0, 4) if dd > 3 else random.randint(0, 2)
+        self.finish("complete", int(round(LOS_ROW - spot[0])) + yac, i)
+
+
+def _bowl_ball_on(ytg):
+    return f"Own {100 - ytg}" if ytg > 50 else f"Opp {ytg}"
+
+
+def _bowl_draw(s, p, info, banner=""):
+    h, w = s.getmaxyx()
+    s.erase()
+    x0 = max(0, (w - (BOWL_COLS + 2 + 3 + 24)) // 2)
+    y0 = 1
+    center(s, 0, "PIXEL BOWL", col(GREEN) | curses.A_BOLD)
+    box(s, y0, x0, BOWL_ROWS + 2, BOWL_COLS + 2, col(BLUE))
+    fy, fx = y0 + 1, x0 + 1
+
+    for r in range(BOWL_ROWS):
+        if (LOS_ROW - r) % 5 == 0:
+            put(s, fy + r, fx, "· " * (BOWL_COLS // 2), curses.A_DIM)
+    put(s, fy + LOS_ROW, fx, "─" * BOWL_COLS, col(YELLOW))
+    first = LOS_ROW - info["togo"]
+    if 0 <= first < BOWL_ROWS:
+        put(s, fy + first, fx, "═" * BOWL_COLS, col(CYAN) | curses.A_BOLD)
+    goal = LOS_ROW - info["ytg"]
+    if 0 <= goal < BOWL_ROWS:
+        put(s, fy + goal, fx, "▓" * BOWL_COLS, col(GREEN) | curses.A_BOLD)
+
+    def spot(pos):
+        return fy + max(0, min(BOWL_ROWS - 1, int(round(pos[0])))), fx + max(0, min(BOWL_COLS - 1, int(round(pos[1]))))
+
+    for r in p.rushers:
+        put(s, *spot(r["pos"]), "X", col(RED) | curses.A_BOLD)
+    for d in p.cover:
+        put(s, *spot(d["pos"]), "X", col(RED) | curses.A_BOLD)
+    for i in range(len(p.recv)):
+        put(s, *spot(p.recv_pos(i)), str(i + 1), col(CYAN) | curses.A_BOLD)
+    put(s, *spot(p.qb), "Q", col(YELLOW) | curses.A_BOLD)
+    if p.state == "air" and p.ball:
+        put(s, *spot(p.ball_pos()), "●", curses.A_BOLD)
+
+    sx = x0 + BOWL_COLS + 5
+    togo = "Goal" if info["togo"] >= info["ytg"] else info["togo"]
+    side = [
+        (f"Quarter {info['q']} of 4", curses.A_BOLD),
+        ("", 0),
+        (f"YOU  {info['you']}", col(CYAN) | curses.A_BOLD),
+        (f"CPU  {info['cpu']}", col(RED) | curses.A_BOLD),
+        ("", 0),
+        (f"{ORDINALS[info['down'] - 1]} & {togo}", col(YELLOW) | curses.A_BOLD),
+        (f"Ball on {_bowl_ball_on(info['ytg'])}", 0),
+        ("", 0),
+        ("SPACE   snap", curses.A_DIM),
+        ("←/→     move QB", curses.A_DIM),
+        ("1 2 3   throw", curses.A_DIM),
+        ("q       quit", curses.A_DIM),
+    ]
+    for i, (text, attr) in enumerate(side):
+        put(s, y0 + 1 + i, sx, text, attr)
+    if banner:
+        center(s, y0 + BOWL_ROWS + 3, banner, curses.A_BOLD)
+    s.refresh()
+
+
+def _bowl_run(s, p, info):
+    """Run one play in real time. Returns (kind, yards)."""
+    s.timeout(0)
+    curses.flushinp()
+    tick = 0.07
+    while p.state != "done":
+        t0 = time.time()
+        while True:
+            k = s.getch()
+            if k == -1:
+                break
+            if is_quit(k):
+                raise QuitBowl
+            if k in (curses.KEY_LEFT, ord("a"), ord("A")):
+                p.move_qb(-1.5)
+            elif k in (curses.KEY_RIGHT, ord("d"), ord("D")):
+                p.move_qb(1.5)
+            elif ord("1") <= k <= ord("3"):
+                p.throw(k - ord("1"))
+        p.step()
+        _bowl_draw(s, p, info)
+        left = tick - (time.time() - t0)
+        if left > 0:
+            time.sleep(left)
+    kind, yards, idx = p.result
+    return kind, yards, idx
+
+
+def _bowl_banner(kind, yards, idx):
+    if kind == "complete":
+        return f"Complete to #{idx + 1} for {yards} yard{'s' if abs(yards) != 1 else ''}"
+    if kind == "incomplete":
+        return "Pass broken up" if idx is not None else "Incomplete"
+    if kind == "int":
+        return "INTERCEPTED!"
+    return "SACKED for a 7 yard loss"
+
+
+def _bowl_presnap(s, p, info, note, can_kick):
+    options = "SPACE = snap"
+    if info["down"] == 4:
+        options += "   P = punt" + ("   K = field goal" if can_kick else "")
+    _bowl_draw(s, p, info, f"{note}   {options}".strip())
+    s.timeout(-1)
+    curses.flushinp()
+    while True:
+        k = s.getch()
+        if is_quit(k):
+            raise QuitBowl
+        if k in (ord(" "), 10, 13, curses.KEY_ENTER):
+            return "snap"
+        if info["down"] == 4 and k in (ord("p"), ord("P")):
+            return "punt"
+        if info["down"] == 4 and can_kick and k in (ord("k"), ord("K")):
+            return "kick"
+
+
+def _bowl_drive(s, q, you, cpu):
+    """One of your drives. Returns (points, summary)."""
+    level = q - 1
+    ytg, down, togo = 75, 1, 10
+    note = "Your ball"
+    while True:
+        p = _Play(level)
+        info = {"q": q, "you": you, "cpu": cpu, "down": down, "togo": togo, "ytg": ytg}
+        can_kick = ytg <= 45
+        action = _bowl_presnap(s, p, info, note, can_kick)
+        if action == "punt":
+            return 0, "You punted."
+        if action == "kick":
+            dist = ytg + 17
+            if random.random() < max(0.2, 0.95 - (dist - 20) * 0.015):
+                return 3, f"Field goal from {dist} yards is good!"
+            return 0, f"The {dist} yard field goal is no good."
+        kind, yards, idx = _bowl_run(s, p, info)
+        banner = _bowl_banner(kind, yards, idx)
+        if kind == "int":
+            _bowl_draw(s, p, info, banner)
+            time.sleep(1.3)
+            return 0, "Intercepted. Drive over."
+        ytg = min(99, ytg - yards)
+        if ytg <= 0:
+            _bowl_draw(s, p, info, banner + "   TOUCHDOWN!")
+            time.sleep(1.5)
+            return 7, "Touchdown!"
+        togo -= yards
+        if togo <= 0:
+            down, togo = 1, min(10, ytg)
+            note = banner + "   FIRST DOWN!"
+        else:
+            down += 1
+            note = banner
+            if down > 4:
+                _bowl_draw(s, p, info, banner)
+                time.sleep(1.2)
+                return 0, "Turnover on downs."
+        _bowl_draw(s, p, info, note)
+        time.sleep(1.1)
+
+
+def _bowl_cpu_drive(q):
+    roll = random.random()
+    td = 0.24 + 0.03 * q
+    if roll < td:
+        return 7, "The CPU scored a touchdown."
+    if roll < td + 0.20:
+        return 3, "The CPU kicked a field goal."
+    return 0, "The CPU's drive stalled."
+
+
+def play_bowl(s):
+    h, w = s.getmaxyx()
+    if w < BOWL_COLS + 32 or h < BOWL_ROWS + 5:
+        return too_small(s)
+    k = message(s, "PIXEL BOWL", [
+        "You are the quarterback. Four quarters, one drive each.",
+        "SPACE snaps the ball. Left and right move your QB.",
+        "Press 1, 2 or 3 to throw to that receiver. Lead is automatic.",
+        "Open receivers are far from the red X defenders.",
+        "Move the chains for a first down every 10 yards.",
+        "Touchdown = 7 points, field goal = 3. Beat the CPU!",
+    ], col(GREEN))
+    if is_quit(k):
+        return
+    you = cpu = 0
+    try:
+        for q in range(1, 5):
+            pts, text = _bowl_drive(s, q, you, cpu)
+            you += pts
+            cpu_pts, cpu_text = _bowl_cpu_drive(q)
+            cpu += cpu_pts
+            k = message(s, f"END OF QUARTER {q}", [
+                text, cpu_text, "", f"YOU {you}   CPU {cpu}",
+            ], col(YELLOW))
+            if is_quit(k):
+                return
+    except QuitBowl:
+        return
+    record("bowl_best", you, "max")
+    if you > cpu:
+        record("bowl_wins", 1, "add")
+        title, attr = "YOU WIN!", col(GREEN)
+    elif you < cpu:
+        title, attr = "CPU WINS", col(RED)
+    else:
+        title, attr = "TIE GAME", col(YELLOW)
+    message(s, title, [f"Final score: YOU {you}  CPU {cpu}"], attr)
+
+
 # ------------------------------------------------------------------- menu
 GAMES = [
     ("Snake", play_snake, "Eat, grow, don't crash"),
     ("Pong", play_pong, "Beat the CPU to 7"),
     ("Tic-Tac-Toe", play_ttt, "You vs a mostly unbeatable computer"),
     ("Hangman", play_hangman, "Guess the word in 6 misses"),
+    ("Pixel Bowl", play_bowl, "Throw passes, score touchdowns"),
 ]
 
 
@@ -500,9 +860,10 @@ def menu(s):
         sc = load_scores()
         center(s, top + 6 + len(GAMES) * 2,
                f"Snake best: {sc.get('snake', 0)}   Wins - Pong: {sc.get('pong_wins', 0)}  "
-               f"Tic-Tac-Toe: {sc.get('ttt_wins', 0)}  Hangman: {sc.get('hangman_wins', 0)}",
+               f"Tic-Tac-Toe: {sc.get('ttt_wins', 0)}  Hangman: {sc.get('hangman_wins', 0)}  "
+               f"Pixel Bowl: {sc.get('bowl_wins', 0)}",
                curses.A_DIM)
-        center(s, top + 8 + len(GAMES) * 2, "↑/↓ + Enter, or press 1-4.   q = quit", curses.A_DIM)
+        center(s, top + 8 + len(GAMES) * 2, "↑/↓ + Enter, or press 1-5.   q = quit", curses.A_DIM)
         s.refresh()
 
         k = wait_key(s)
